@@ -191,13 +191,16 @@ an active transaction log). Order: load → start → stop → check.
 bash smoke/smoke-test.sh       # Docker: backup under load, cold load, recovery, consistency check
 bash smoke/multidb-test.sh     # Docker: CREATE DATABASE, backup.all(), hot restores of app and
                                #         neo4j into the running server, cold restore of all three
+bash smoke/multidb-load-test.sh # Docker: two loaded databases, backup.all() while both are under
+                               #         write load, hot restore of one while the other serves,
+                               #         cold restore + invariant checks on every database
 bash smoke/cli-backup-test.sh  # Docker: neo4j-admin database backup -> database load -> start
                                #         recovery -> count
 ```
 
 
-All three need Docker and `graphstack/dozerdb:2026.10.2-1.2.1` (override with `IMAGE=...`).
-They publish no ports and remove only the `nhb-*` containers they started.
+The Docker scripts need Docker and `graphstack/dozerdb:2026.10.2-1.2.1` (override with
+`IMAGE=...`). They publish no ports and remove only the `nhb-*` containers they started.
 
 ## 7. Troubleshooting
 
@@ -217,12 +220,19 @@ They publish no ports and remove only the `nhb-*` containers they started.
 
 - No differential/incremental backups: every dump is full (compressed ZSTD).
 - Checkpoints are blocked on the target database while its store is copied (same as
-  Enterprise online backup); transaction logs grow meanwhile — keep `db.tx_log.rotation.retention_policy`
-  generous.
+  Enterprise online backup), and the kernel's store-file listing is held open for the same
+  window so Lucene index snapshots cannot be deleted underneath the copy; transaction logs
+  grow meanwhile — keep `db.tx_log.rotation.retention_policy` generous.
 - The plugin uses internal kernel APIs (`org.neo4j.wal.*`, `StoreFileListing`,
   `TransactionIdStore`): rebuild and rerun the tests for every Neo4j minor version.
 - `restore.database` from a FIFO/stream is not implemented; restore reads a regular file
   from `server.backup.directory`.
+- `restore.database` stops the target, replaces its files, then starts it. If the dump is
+  corrupt or from an incompatible lineage, recovery fails and the target stays unavailable;
+  keep the dump and retry with a known-good one (the procedure has no rollback copy).
+- `backup.all()` copies databases sequentially, not at one atomic point in time. Do not create
+  or drop databases during the run if you intend to cold-restore the whole server: the
+  `system.dump` catalog and the user-database dumps would disagree.
 - The CLI implements backup only; restoring uses `restore.database` (§4) or
   `neo4j-admin database load` (§5).
 

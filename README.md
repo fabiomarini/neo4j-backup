@@ -132,14 +132,18 @@ For each database:
 
 1. Resolve the database and fail if it is not started.
 2. Take the checkpoint mutex's store-copy lock with a checkpoint as the entry action. Every
-   transaction committed so far is now in the store files, and no checkpoint or log pruning can
-   run until the lock is released.
+   transaction committed before that checkpoint is now in the store files, and no checkpoint or
+   log pruning can run until the lock is released. Transactions that commit during the copy are
+   covered by the copied transaction log instead.
 3. Archive the store files from the kernel's store-file listing, the same one Neo4j's own store
-   copy uses. The listing pins the current Lucene index snapshots, so index files are not deleted
-   or changed while they are copied.
+   copy uses. The listing stays open for the whole copy: it pins the current Lucene index
+   snapshots, so index files are not deleted or changed while they are copied.
 4. Only after every store file is written, read the position of the last closed transaction, then
    archive the transaction log files oldest first. The live log is copied only up to that
    position, not to end of file: on Linux the log file is preallocated and its tail is zeros.
+   Reading the bound after the store copy is what makes the ordering safe: a dirty page can be
+   evicted to disk during the copy without a checkpoint, so the copied log must include every
+   transaction that could have touched a page already written.
 5. Release the lock, finish the archive, fsync.
 
 Writes keep committing throughout. When the restored database first starts, recovery replays the
@@ -152,12 +156,16 @@ Transactions closed after the log position was read are not in the backup.
 ./mvnw test                  # unit tests and the embedded integration test
 bash smoke/smoke-test.sh     # Docker: dozerdb 2026.10.2-1.2.1, backup under load, load, start, count, check
 bash smoke/multidb-test.sh   # Docker: multi-database backup.all(), hot restores, cold restore
+bash smoke/multidb-load-test.sh # Docker: multi-database backup.all() + hot restore under sustained load
 bash smoke/cli-backup-test.sh # Docker: neo4j-admin database backup -> database load -> start -> count
 ```
 
 The smoke tests need Docker and the `graphstack/dozerdb:2026.10.2-1.2.1` image (override with
 `IMAGE=...`). `smoke/multidb-test.sh` additionally checks DozerDB's multi-database feature:
 `CREATE DATABASE`, `backup.all()` over all databases, and a full restore including `system.dump`.
+`smoke/multidb-load-test.sh` keeps two DozerDB databases under sustained write load while
+`backup.all()` runs, then hot-restores one database while the other keeps serving, and finally
+cold-restores every dump and checks that each database's multi-record invariant is intact.
 `smoke/cli-backup-test.sh` exercises the CLI end to end: `neo4j-admin database backup` over
 Bolt, then `neo4j-admin database load` of the resulting `.backup` artifact.
 They publish no ports and remove only the `nhb-*` containers they started.

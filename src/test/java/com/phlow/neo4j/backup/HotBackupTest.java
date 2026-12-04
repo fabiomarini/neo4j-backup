@@ -41,6 +41,8 @@ import org.neo4j.io.fs.DefaultFileSystemAbstraction;
 import org.neo4j.io.layout.DatabaseLayout;
 import org.neo4j.io.layout.Neo4jLayout;
 import org.neo4j.kernel.api.procedure.GlobalProcedures;
+import org.neo4j.storageengine.api.TransactionIdStore;
+import org.neo4j.wal.LogPosition;
 import org.neo4j.wal.checkpoint.CheckPointer;
 import org.neo4j.wal.checkpoint.SimpleTriggerInfo;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
@@ -100,6 +102,48 @@ class HotBackupTest {
                     .executeTransactionally("MATCH (n:T) RETURN count(n) AS c", Map.of(),
                             res -> (Long) res.next().get("c"));
             assertThat(count).isEqualTo(100);
+        } finally {
+            restored.shutdown();
+        }
+    }
+
+    @Test
+    void logBoundIsReadAfterTheStoreCopyAndCoversWritesCommittedWhileOpen() throws Exception {
+        TransactionIdStore txIdStore = api.getDependencyResolver().resolveDependency(TransactionIdStore.class);
+        long before = txIdStore.getHighestGapFreeClosedTransactionId();
+        Path archive = backups.resolve("open-window.dump");
+
+        try (HotBackupSnapshot snapshot = HotBackupSnapshot.open(api, NullLog.getInstance())) {
+            // Checkpoints are blocked while the snapshot is open, so this transaction cannot be
+            // checkpointed into the store; the copied transaction log has to carry it.
+            api.executeTransactionally("CREATE (:AfterSnapshotOpen)");
+            long after = txIdStore.getHighestGapFreeClosedTransactionId();
+            assertThat(after).isGreaterThan(before);
+            LogPosition afterPosition = txIdStore.getHighestGapFreeClosedTransaction().logPosition();
+
+            try (DumpArchiveWriter writer =
+                    new DumpArchiveWriter(archive, snapshot.fileCount(), snapshot.contentBytes())) {
+                snapshot.writeTo(writer);
+            }
+
+            // The bound is the last closed transaction *after* the store entries were written.
+            assertThat(snapshot.bound().getLogVersion()).isGreaterThanOrEqualTo(afterPosition.getLogVersion());
+            if (snapshot.bound().getLogVersion() == afterPosition.getLogVersion()) {
+                assertThat(snapshot.bound().getByteOffset())
+                        .isGreaterThanOrEqualTo(afterPosition.getByteOffset());
+            }
+        }
+
+        assertThat(countOf(restore(archive), "AfterSnapshotOpen")).isEqualTo(1);
+    }
+
+    private static long countOf(Path home, String label) {
+        DatabaseManagementService restored = new DatabaseManagementServiceBuilder(home).build();
+        try {
+            return restored.database("neo4j")
+                    .executeTransactionally(
+                            "MATCH (n:`" + label + "`) RETURN count(n) AS c", Map.of(),
+                            res -> (Long) res.next().get("c"));
         } finally {
             restored.shutdown();
         }

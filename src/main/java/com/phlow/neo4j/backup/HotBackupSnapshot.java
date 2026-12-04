@@ -34,9 +34,16 @@ import org.neo4j.wal.checkpoint.StoreCopyCheckPointMutex;
 
 /**
  * A consistent snapshot of one started database: store files, checkpoint files, and transaction logs
- * bounded at the last closed transaction, taken under the store-copy mutex. The mutex (and with it all
- * checkpoints of the database) stays held until close(), so the files listed here may only be read
- * while the snapshot is open.
+ * bounded at the last closed transaction. The store-copy mutex (and with it all checkpoints of the
+ * database) stays held until close(), and the kernel's store-file listing stays open as well so the
+ * Lucene index snapshots it pinned cannot be deleted while the files are copied.
+ *
+ * <p>The store files are listed at open(), but the transaction-log bound is only read after every
+ * store file has been written. Writes keep committing during the copy and Neo4j can evict a dirty
+ * page to disk at any time (independently of a checkpoint). Reading the bound after the store copy
+ * guarantees that the copied logs cover every transaction whose pages may have reached the copied
+ * store files; transactions that commit during the copy are either fully in the store, or fully in
+ * the log, or both. Reading it earlier would let recovery miss a partially evicted transaction.
  */
 public final class HotBackupSnapshot implements Resource {
 
@@ -49,41 +56,60 @@ public final class HotBackupSnapshot implements Resource {
     private static final long CLOSE_POLL_MILLIS = 10;
 
     private final Resource lock;
+    /** Held open until close(): pins the index snapshots used by the store-file listing. */
+    private final ResourceIterator<Path> listing;
+
     private final String database;
     private final byte[] storeId;
     private final UUID databaseId;
     private final Instant backupTime;
     private final long checkpointAppendIndex;
-    private final long highestAppendIndex;
-    private final LogPosition bound;
-    private final List<Entry> entries;
+    private final List<Entry> storeEntries;
     private final long fileCount;
     private final long contentBytes;
+
+    private final TransactionIdStore txIdStore;
+    private final LogFile logFile;
+    private final Path txDir;
+    private final InternalLog log;
+
+    private volatile List<Entry> logEntries;
+    private volatile long highestAppendIndex;
+    private volatile LogPosition bound;
     private boolean closed;
 
     private HotBackupSnapshot(
             Resource lock,
+            ResourceIterator<Path> listing,
             String database,
             byte[] storeId,
             UUID databaseId,
             Instant backupTime,
             long checkpointAppendIndex,
             long highestAppendIndex,
-            LogPosition bound,
-            List<Entry> entries)
+            List<Entry> storeEntries,
+            TransactionIdStore txIdStore,
+            LogFile logFile,
+            Path txDir,
+            InternalLog log)
             throws IOException {
         this.lock = lock;
+        this.listing = listing;
         this.database = database;
         this.storeId = storeId;
         this.databaseId = databaseId;
         this.backupTime = backupTime;
         this.checkpointAppendIndex = checkpointAppendIndex;
         this.highestAppendIndex = highestAppendIndex;
-        this.bound = bound;
-        this.entries = entries;
+        this.storeEntries = storeEntries;
+        this.txIdStore = txIdStore;
+        this.logFile = logFile;
+        this.txDir = txDir;
+        this.log = log;
+
         long files = 0;
         long bytes = 0;
-        for (Entry e : entries) {
+        for (Entry e : storeEntries) {
             if (!e.directory()) {
                 files++;
                 bytes += Files.size(e.path());
@@ -95,8 +121,8 @@ public final class HotBackupSnapshot implements Resource {
 
     /**
      * Checkpoints the database under the store-copy mutex, lists its store files through the kernel
-     * (pinning their snapshots), and bounds the transaction logs at the last closed transaction.
-     * The mutex is held on return; close() releases it.
+     * (pinning their snapshots), and leaves the transaction-log bound to be read after the store
+     * files have been copied. The mutex is held on return; close() releases it.
      */
     static HotBackupSnapshot open(GraphDatabaseAPI target, InternalLog log) throws IOException {
         DependencyResolver deps = target.getDependencyResolver();
@@ -119,92 +145,131 @@ public final class HotBackupSnapshot implements Resource {
         long[] appendIndex = new long[1];
         Resource lock = mutex.storeCopy(
                 () -> appendIndex[0] = checkPointer.tryCheckPoint(new SimpleTriggerInfo("hot backup")));
+        ResourceIterator<Path> listing = null;
         try {
             log.info("Hot backup of '%s': checkpoint done at append index %d", name, appendIndex[0]);
             List<Entry> entries = new ArrayList<>();
 
-            // The kernel's listing, not a directory walk: Lucene deletes segment files at any time, and
-            // keeping the iterator open pins its snapshots until the listing is complete.
-            try (ResourceIterator<Path> listing =
-                    database.getStoreFileListing().builder().excludeLogFiles().build()) {
-                Set<Path> directories = new HashSet<>();
-                entries.add(new Entry(dbDir, dbDir, WHOLE_FILE, true));
-                directories.add(dbDir);
-                while (listing.hasNext()) {
-                    Path p = listing.next();
-                    if (!p.startsWith(dbDir)) {
-                        throw new IOException("Store file " + p + " is outside the database directory " + dbDir);
-                    }
-                    List<Path> parents = new ArrayList<>();
-                    for (Path d = p.getParent(); d != null && !d.equals(dbDir); d = d.getParent()) {
-                        parents.add(0, d);
-                    }
-                    for (Path d : parents) {
-                        if (directories.add(d)) {
-                            entries.add(new Entry(dbDir, d, WHOLE_FILE, true));
-                        }
-                    }
-                    entries.add(new Entry(dbDir, p, WHOLE_FILE, false));
+            // The kernel's listing, not a directory walk: Lucene deletes segment files at any time.
+            // Keep the returned iterator open (do not close it after collecting the paths) for as long
+            // as the snapshot is open: it holds the index snapshots that keep those files alive while
+            // the archive is written.
+            listing = database.getStoreFileListing().builder().excludeLogFiles().build();
+            Set<Path> directories = new HashSet<>();
+            entries.add(new Entry(dbDir, dbDir, WHOLE_FILE, true));
+            directories.add(dbDir);
+            while (listing.hasNext()) {
+                Path p = listing.next();
+                if (!p.startsWith(dbDir)) {
+                    throw new IOException("Store file " + p + " is outside the database directory " + dbDir);
                 }
+                List<Path> parents = new ArrayList<>();
+                for (Path d = p.getParent(); d != null && !d.equals(dbDir); d = d.getParent()) {
+                    parents.add(0, d);
+                }
+                for (Path d : parents) {
+                    if (directories.add(d)) {
+                        entries.add(new Entry(dbDir, d, WHOLE_FILE, true));
+                    }
+                }
+                entries.add(new Entry(dbDir, p, WHOLE_FILE, false));
             }
 
-            LogFile logFile = wal.getLogFile();
+            // Checkpoint files are immutable while the store-copy lock is held, so they can be listed
+            // now. Transaction logs are listed later, once the store copy has finished.
             for (Path f : checkpointFiles(wal)) {
                 entries.add(new Entry(txDir, f, WHOLE_FILE, false));
             }
 
-            // Only now bound the logs: every page in the listed store belongs to a transaction committed
-            // by now, and the closed position covers all of them.
-            ClosedTransactionMetadata lastClosed = awaitClosed(txIdStore);
-            LogPosition bound = lastClosed.logPosition();
-            boolean boundWritten = false;
-            for (Path f : transactionLogFiles(logFile)) {
-                long version = logFile.getLogVersion(f);
-                if (version < bound.getLogVersion()) {
-                    entries.add(new Entry(txDir, f, WHOLE_FILE, false));
-                } else if (version == bound.getLogVersion()) {
-                    entries.add(new Entry(txDir, f, bound.getByteOffset(), false));
-                    boundWritten = true;
-                }
-            }
-            if (!boundWritten) {
-                throw new IOException("Transaction log version " + bound.getLogVersion()
-                        + " holding the last closed transaction is not among the log files in " + txDir);
-            }
-            log.info("Hot backup of '%s': transaction logs bounded at version %d offset %d (last closed tx %d)",
-                    name, bound.getLogVersion(), bound.getByteOffset(), lastClosed.transactionId().id());
-
             return new HotBackupSnapshot(
                     lock,
+                    listing,
                     name,
                     storeId,
                     databaseId,
                     backupTime,
                     appendIndex[0],
-                    lastClosed.transactionId().appendIndex(),
-                    bound,
-                    entries);
+                    // Provisional, for the streaming metadata row: the exact bound is read after the
+                    // store copy in logEntries() and may be later.
+                    txIdStore.getHighestGapFreeClosedTransaction().transactionId().appendIndex(),
+                    entries,
+                    txIdStore,
+                    wal.getLogFile(),
+                    txDir,
+                    log);
         } catch (IOException | RuntimeException | Error e) {
+            if (listing != null) {
+                try {
+                    listing.close();
+                } catch (RuntimeException suppressed) {
+                    e.addSuppressed(suppressed);
+                }
+            }
             lock.close();
             throw e;
         }
     }
 
-    /** Writes every entry into a .dump archive writer. Only valid while the snapshot is open. */
-    void writeTo(DumpArchiveWriter writer) throws IOException {
-        for (Entry e : entries) {
-            if (e.directory()) {
-                writer.addDirectory(e.root(), e.path());
-            } else if (e.limit() == WHOLE_FILE) {
-                writer.addFile(e.root(), e.path());
-            } else {
-                writer.addFile(e.root(), e.path(), e.limit());
+    /**
+     * Computes and returns the transaction-log entries. Must be called only after every store entry
+     * has been written: the bound is the last closed transaction at this point, so the copied log
+     * covers any page the store copy may have picked up. Idempotent; the first result is cached.
+     */
+    List<Entry> logEntries() throws IOException {
+        List<Entry> computed = logEntries;
+        if (computed != null) {
+            return computed;
+        }
+        ClosedTransactionMetadata lastClosed = awaitClosed(txIdStore);
+        LogPosition lastClosedPosition = lastClosed.logPosition();
+        List<Entry> entries = new ArrayList<>();
+        boolean boundWritten = false;
+        for (Path f : transactionLogFiles(logFile)) {
+            long version = logFile.getLogVersion(f);
+            if (version < lastClosedPosition.getLogVersion()) {
+                entries.add(new Entry(txDir, f, WHOLE_FILE, false));
+            } else if (version == lastClosedPosition.getLogVersion()) {
+                entries.add(new Entry(txDir, f, lastClosedPosition.getByteOffset(), false));
+                boundWritten = true;
             }
+        }
+        if (!boundWritten) {
+            throw new IOException("Transaction log version " + lastClosedPosition.getLogVersion()
+                    + " holding the last closed transaction is not among the log files in " + txDir);
+        }
+        this.bound = lastClosedPosition;
+        this.highestAppendIndex = lastClosed.transactionId().appendIndex();
+        this.logEntries = entries;
+        log.info("Hot backup of '%s': transaction logs bounded at version %d offset %d (last closed tx %d)",
+                database, lastClosedPosition.getLogVersion(), lastClosedPosition.getByteOffset(),
+                lastClosed.transactionId().id());
+        return entries;
+    }
+
+    /** Writes every store entry, then the transaction-log entries. Only valid while the snapshot is open. */
+    void writeTo(DumpArchiveWriter writer) throws IOException {
+        for (Entry e : storeEntries) {
+            write(writer, e);
+        }
+        // Only after the store files: the bound must cover every transaction whose pages may have
+        // reached the copied store.
+        for (Entry e : logEntries()) {
+            write(writer, e);
         }
     }
 
-    List<Entry> entries() {
-        return entries;
+    private static void write(DumpArchiveWriter writer, Entry e) throws IOException {
+        if (e.directory()) {
+            writer.addDirectory(e.root(), e.path());
+        } else if (e.limit() == WHOLE_FILE) {
+            writer.addFile(e.root(), e.path());
+        } else {
+            writer.addFile(e.root(), e.path(), e.limit());
+        }
+    }
+
+    List<Entry> storeEntries() {
+        return storeEntries;
     }
 
     String database() {
@@ -247,7 +312,11 @@ public final class HotBackupSnapshot implements Resource {
     public void close() {
         if (!closed) {
             closed = true;
-            lock.close();
+            try {
+                listing.close();
+            } finally {
+                lock.close();
+            }
         }
     }
 

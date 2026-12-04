@@ -37,14 +37,16 @@ public final class HotBackupStream {
 
     /** Streams the snapshot; closing the returned stream releases the store-copy lock. */
     public static Stream<Row> stream(HotBackupSnapshot snapshot) {
-        RowIterator iterator = new RowIterator(snapshot, snapshot.entries());
+        RowIterator iterator = new RowIterator(snapshot, snapshot.storeEntries());
         Spliterator<Row> spliterator = Spliterators.spliteratorUnknownSize(iterator, Spliterator.ORDERED);
         return StreamSupport.stream(spliterator, false).onClose(iterator::closeQuietly);
     }
 
     private static final class RowIterator implements Iterator<Row> {
         private final HotBackupSnapshot snapshot;
-        private final List<HotBackupSnapshot.Entry> entries;
+        private final List<HotBackupSnapshot.Entry> storeEntries;
+        private List<HotBackupSnapshot.Entry> entries;
+        private boolean logEntriesLoaded;
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream(CHUNK_SIZE + BLOCK_SIZE);
         private final TarEntryWriter tar = new TarEntryWriter(buffer);
         private final byte[] block = new byte[BLOCK_SIZE];
@@ -56,9 +58,10 @@ public final class HotBackupStream {
         private boolean tarFinished;
         private boolean closed;
 
-        RowIterator(HotBackupSnapshot snapshot, List<HotBackupSnapshot.Entry> entries) {
+        RowIterator(HotBackupSnapshot snapshot, List<HotBackupSnapshot.Entry> storeEntries) {
             this.snapshot = snapshot;
-            this.entries = entries;
+            this.storeEntries = storeEntries;
+            this.entries = storeEntries;
         }
 
         @Override
@@ -93,35 +96,46 @@ public final class HotBackupStream {
 
         /** Advances the tar by one block, one entry, or the trailer. */
         private void pump() throws IOException {
-            if (remaining > 0) {
-                int read = current.read(block, 0, (int) Math.min(remaining, block.length));
-                if (read <= 0) {
-                    throw new IOException("File shrank while streaming");
+            while (true) {
+                if (remaining > 0) {
+                    int read = current.read(block, 0, (int) Math.min(remaining, block.length));
+                    if (read <= 0) {
+                        throw new IOException("File shrank while streaming");
+                    }
+                    tar.write(block, 0, read);
+                    remaining -= read;
+                    return;
                 }
-                tar.write(block, 0, read);
-                remaining -= read;
-                return;
-            }
-            if (current != null) {
-                current.close();
-                current = null;
-                tar.endFile(entryBytes);
-            }
-            if (entryIndex >= entries.size()) {
-                tar.finish();
-                tarFinished = true;
-                return;
-            }
-            HotBackupSnapshot.Entry e = entries.get(entryIndex++);
-            if (e.directory()) {
-                tar.addDirectory(e.root(), e.path());
-            } else {
+                if (current != null) {
+                    current.close();
+                    current = null;
+                    tar.endFile(entryBytes);
+                }
+                if (entryIndex >= entries.size()) {
+                    if (!logEntriesLoaded) {
+                        // Every store entry has been streamed: only now read the log bound and append
+                        // the log entries, so the copied log covers pages evicted during the copy.
+                        logEntriesLoaded = true;
+                        entries = snapshot.logEntries();
+                        entryIndex = 0;
+                        continue;
+                    }
+                    tar.finish();
+                    tarFinished = true;
+                    return;
+                }
+                HotBackupSnapshot.Entry e = entries.get(entryIndex++);
+                if (e.directory()) {
+                    tar.addDirectory(e.root(), e.path());
+                    continue;
+                }
                 entryBytes = e.limit() == HotBackupSnapshot.WHOLE_FILE
                         ? java.nio.file.Files.size(e.path())
                         : e.limit();
                 tar.startFile(e.root(), e.path(), entryBytes);
                 current = java.nio.file.Files.newInputStream(e.path());
                 remaining = entryBytes;
+                return;
             }
         }
 
@@ -141,7 +155,7 @@ public final class HotBackupStream {
         void closeQuietly() {
             try {
                 close();
-            } catch (IOException ignored) {
+            } catch (IOException | RuntimeException ignored) {
                 // the stream is already failing or done; the lock release is best effort from here
             }
         }

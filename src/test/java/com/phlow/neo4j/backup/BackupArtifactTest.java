@@ -91,6 +91,39 @@ class BackupArtifactTest {
     }
 
     @Test
+    void assembleLeavesNoPartialArtifactWhenTheStreamFails() throws Exception {
+        Path target = dir.resolve("app.backup");
+        BackupDescription description = new BackupDescription(
+                "app", StoreId.UNKNOWN, DatabaseIdFactory.from(UUID.randomUUID()),
+                LocalDateTime.now(ZoneOffset.UTC), false, true, true, 0L, 0L);
+        java.util.Iterator<byte[]> chunks = new java.util.Iterator<>() {
+            private int calls;
+
+            @Override
+            public boolean hasNext() {
+                return calls < 2;
+            }
+
+            @Override
+            public byte[] next() {
+                if (calls++ == 0) {
+                    return new byte[] {1, 2, 3};
+                }
+                throw new IllegalStateException("stream broke");
+            }
+        };
+
+        assertThatThrownBy(() -> ArtifactAssembler.assemble(target, description, true, 1L, 3L, chunks))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("stream broke");
+        assertThat(target).doesNotExist();
+        try (var files = Files.list(dir)) {
+            assertThat(files.map(p -> p.getFileName().toString()).toList())
+                    .noneMatch(name -> name.endsWith(".tmp"));
+        }
+    }
+
+    @Test
     void assembleRefusesToOverwrite(@TempDir Path other) throws Exception {
         Path target = other.resolve("app.backup");
         Files.createFile(target);

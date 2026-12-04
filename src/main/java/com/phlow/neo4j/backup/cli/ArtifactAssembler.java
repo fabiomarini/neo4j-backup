@@ -46,6 +46,11 @@ public final class ArtifactAssembler {
      * Writes chunks into a new artifact; refuses to overwrite an existing file. Returns body bytes.
      * Compressed artifacts carry the dump size metadata (int 1, long files, long bytes) inside the
      * ZSTD stream, right after the manifest — the Loader reads it whenever the stream is a Zstd one.
+     *
+     * <p>The body is assembled in a temporary file next to the target and moved into place only after
+     * it is complete. A failed or interrupted backup therefore never leaves a truncated
+     * {@code <database>.backup} that a later run refuses to overwrite and an operator could mistake
+     * for a valid artifact.
      */
     public static long assemble(
             Path target,
@@ -62,25 +67,38 @@ public final class ArtifactAssembler {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        BackupCompressionFormat format = BackupFormatSelector.selectWriteFormat(compress);
-        format.setMetadata(description);
-        long written = 0;
-        try (OutputStream out = format.compress(Files.newOutputStream(target, StandardOpenOption.CREATE_NEW))) {
-            if (compress) {
-                DataOutputStream metadata = new DataOutputStream(out);
-                metadata.writeInt(1);
-                metadata.writeLong(fileCount);
-                metadata.writeLong(contentBytes);
-            }
-            while (chunks.hasNext()) {
-                byte[] chunk = chunks.next();
-                if (chunk.length > 0) {
-                    out.write(chunk);
-                    written += chunk.length;
+        Path temp = target.resolveSibling(target.getFileName() + "-" + UUID.randomUUID() + ".tmp");
+        try {
+            BackupCompressionFormat format = BackupFormatSelector.selectWriteFormat(compress);
+            format.setMetadata(description);
+            long written = 0;
+            try (OutputStream raw = Files.newOutputStream(temp, StandardOpenOption.CREATE_NEW);
+                    OutputStream out = format.compress(raw)) {
+                if (compress) {
+                    DataOutputStream metadata = new DataOutputStream(out);
+                    metadata.writeInt(1);
+                    metadata.writeLong(fileCount);
+                    metadata.writeLong(contentBytes);
+                }
+                while (chunks.hasNext()) {
+                    byte[] chunk = chunks.next();
+                    if (chunk.length > 0) {
+                        out.write(chunk);
+                        written += chunk.length;
+                    }
                 }
             }
+            // Same directory, so this is a rename: the target appears only once it is complete, and
+            // an existing target (created concurrently) makes the move fail rather than overwrite.
+            Files.move(temp, target);
+            return written;
+        } finally {
+            try {
+                Files.deleteIfExists(temp);
+            } catch (IOException ignored) {
+                // best effort: a leftover temporary file is harmless, never mask the real outcome
+            }
         }
-        return written;
     }
 
     /** Reads the manifest of an existing artifact. */
