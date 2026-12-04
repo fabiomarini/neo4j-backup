@@ -3,23 +3,17 @@ package com.phlow.neo4j.backup;
 import java.io.DataOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
-import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
-import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream;
 import org.neo4j.dbms.archive.StandardCompressionFormat;
 
 /**
@@ -27,15 +21,11 @@ import org.neo4j.dbms.archive.StandardCompressionFormat;
  * (int 1, long files, long bytes), then a POSIX tar of "./"-relative entries.
  */
 public final class DumpArchiveWriter implements AutoCloseable {
-    private static final int BUFFER_SIZE = 64 * 1024;
 
     private final FileChannel channel;
     private final boolean ownsFile;
     private final OutputStream compressed;
-    private final TarArchiveOutputStream tar;
-    private final byte[] buffer = new byte[BUFFER_SIZE];
-    private long filesWritten;
-    private long bytesWritten;
+    private final TarEntryWriter entries;
     private long archiveBytes;
     private boolean closed;
 
@@ -146,9 +136,7 @@ public final class DumpArchiveWriter implements AutoCloseable {
             metadata.writeInt(1);
             metadata.writeLong(expectedFiles);
             metadata.writeLong(expectedBytes);
-            this.tar = new TarArchiveOutputStream(compressed);
-            this.tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX);
-            this.tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX);
+            this.entries = new TarEntryWriter(compressed);
         } catch (IOException | RuntimeException | Error e) {
             try {
                 channel.close();
@@ -181,68 +169,45 @@ public final class DumpArchiveWriter implements AutoCloseable {
     /** Walks root depth-first (Files.walkFileTree). Adds a directory entry for root ("./") and
      *  each sub-directory, and a file entry for each regular file not matching exclude. */
     public void addDirectoryTree(Path root, Predicate<Path> exclude) throws IOException {
-        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+        Files.walkFileTree(root, new java.nio.file.SimpleFileVisitor<>() {
             @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+            public java.nio.file.FileVisitResult preVisitDirectory(Path dir, java.nio.file.attribute.BasicFileAttributes attrs)
+                    throws IOException {
                 if (exclude.test(dir)) {
-                    return FileVisitResult.SKIP_SUBTREE;
+                    return java.nio.file.FileVisitResult.SKIP_SUBTREE;
                 }
                 addDirectory(root, dir);
-                return FileVisitResult.CONTINUE;
+                return java.nio.file.FileVisitResult.CONTINUE;
             }
 
             @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+            public java.nio.file.FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs)
+                    throws IOException {
                 if (attrs.isRegularFile() && !exclude.test(file)) {
                     addFile(root, file);
                 }
-                return FileVisitResult.CONTINUE;
+                return java.nio.file.FileVisitResult.CONTINUE;
             }
         });
     }
 
     /** Adds one regular file as entry "./" + root.relativize(file), sized when this is called. */
     public void addFile(Path root, Path file) throws IOException {
-        addFile(root, file, Files.size(file));
+        entries.addFile(root, file);
     }
 
     /** Adds the first {@code length} bytes of file as entry "./" + root.relativize(file).
      *  Throws IOException if the file holds fewer than {@code length} bytes. */
     public void addFile(Path root, Path file, long length) throws IOException {
-        if (length < 0) {
-            throw new IllegalArgumentException("Negative length " + length + " for " + file);
-        }
-        long size = Files.size(file);
-        if (size < length) {
-            throw new IOException("File " + file + " is " + size + " bytes, shorter than the " + length
-                    + " bytes requested");
-        }
-        TarArchiveEntry entry = new TarArchiveEntry(entryName(root, file));
-        entry.setSize(length);
-        entry.setModTime(Files.getLastModifiedTime(file).toMillis());
-        tar.putArchiveEntry(entry);
-        try (InputStream in = Files.newInputStream(file)) {
-            long remaining = length;
-            while (remaining > 0) {
-                int read = in.readNBytes(buffer, 0, (int) Math.min(buffer.length, remaining));
-                if (read == 0) {
-                    throw new IOException("File shrank while archiving: " + file);
-                }
-                tar.write(buffer, 0, read);
-                remaining -= read;
-            }
-        }
-        tar.closeArchiveEntry();
-        filesWritten++;
-        bytesWritten += length;
+        entries.addFile(root, file, length);
     }
 
     public long filesWritten() {
-        return filesWritten;
+        return entries.filesWritten();
     }
 
     public long bytesWritten() {
-        return bytesWritten;
+        return entries.bytesWritten();
     }
 
     /** Finishes the tar, closes the zstd stream, fsyncs a regular file on success, always closes the channel. */
@@ -254,7 +219,7 @@ public final class DumpArchiveWriter implements AutoCloseable {
         closed = true;
         boolean finished = false;
         try {
-            tar.finish();
+            entries.finish();
             finished = true;
         } finally {
             try {
@@ -270,13 +235,6 @@ public final class DumpArchiveWriter implements AutoCloseable {
 
     /** Adds a single directory entry "./" + root.relativize(dir) + "/" (root itself gives "./"). */
     public void addDirectory(Path root, Path dir) throws IOException {
-        String name = entryName(root, dir);
-        TarArchiveEntry entry = new TarArchiveEntry(name.endsWith("/") ? name : name + "/");
-        tar.putArchiveEntry(entry);
-        tar.closeArchiveEntry();
-    }
-
-    private static String entryName(Path root, Path path) {
-        return "./" + root.relativize(path);
+        entries.addDirectory(root, dir);
     }
 }

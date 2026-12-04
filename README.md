@@ -1,7 +1,9 @@
 # neo4j-hot-backup
 
 A Neo4j Community / DozerDB 2026.10 plugin that backs up a running database without stopping it.
-It writes a standard `.dump` file that `neo4j-admin database load` reads. Design:
+It writes a standard `.dump` file that `neo4j-admin database load` reads, and ships a real
+`neo4j-admin database backup` command that pulls snapshots over Bolt into native `.backup`
+artifacts. Design:
 [docs/superpowers/specs/2026-10-04-hot-backup-plugin-design.md](docs/superpowers/specs/2026-10-04-hot-backup-plugin-design.md).
 Operational guide: [USAGE.md](USAGE.md).
 
@@ -108,6 +110,22 @@ other databases keep serving throughout; only the target is offline for the dura
 - The dump must belong to the same database lineage; restoring a different server's dumps needs
   the cold path (`system.dump` loaded together with the user databases).
 
+### neo4j-admin database backup (CLI)
+
+The same jar registers `neo4j-admin database backup` when it is also on the admin classpath
+(mount it into `lib/`, not read-only — the container entrypoint chowns it). The command
+authenticates over Bolt (`--user`/`--password` or `NEO4J_PASSWORD`), calls `backup.stream`,
+and writes native `<database>.backup` artifacts (ZSTD, the Enterprise backup format) that
+`neo4j-admin database load` accepts:
+
+```
+neo4j-admin database backup --from=host:7687 --database=app --to-path=/out
+neo4j-admin database backup --from=host:7687 --all --to-path=/out   # every online database
+```
+
+Because the files travel over Bolt, the artifact lands wherever the command runs — no shared
+volume with the server is needed. Restore still uses `restore.database` or `database load`.
+
 ## How consistency works
 
 For each database:
@@ -133,11 +151,15 @@ Transactions closed after the log position was read are not in the backup.
 ```
 ./mvnw test                  # unit tests and the embedded integration test
 bash smoke/smoke-test.sh     # Docker: dozerdb 2026.10.2-1.2.1, backup under load, load, start, count, check
+bash smoke/multidb-test.sh   # Docker: multi-database backup.all(), hot restores, cold restore
+bash smoke/cli-backup-test.sh # Docker: neo4j-admin database backup -> database load -> start -> count
 ```
 
 The smoke tests need Docker and the `graphstack/dozerdb:2026.10.2-1.2.1` image (override with
 `IMAGE=...`). `smoke/multidb-test.sh` additionally checks DozerDB's multi-database feature:
 `CREATE DATABASE`, `backup.all()` over all databases, and a full restore including `system.dump`.
+`smoke/cli-backup-test.sh` exercises the CLI end to end: `neo4j-admin database backup` over
+Bolt, then `neo4j-admin database load` of the resulting `.backup` artifact.
 They publish no ports and remove only the `nhb-*` containers they started.
 
 ## Versioning

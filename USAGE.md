@@ -35,6 +35,16 @@ docker run -d --name dozerdb \
   graphstack/dozerdb:2026.10.2-1.2.1
 ```
 
+To also get `neo4j-admin database backup` inside the container (§3), mount the same
+jar into `lib/` as well:
+
+```bash
+  -v "$PWD/plugins/neo4j-hot-backup-2026.10.2.0.jar:/var/lib/neo4j/lib/neo4j-hot-backup-2026.10.2.0.jar" \
+```
+
+Do not mount it into `lib/` read-only: the container entrypoint `chown`s everything
+under `/var/lib/neo4j`, and a read-only bind mount makes the server fail to start.
+
 ## 2. Procedures
 
 All four are admin-only and return one row per database:
@@ -47,6 +57,10 @@ CALL backup.databaseTo(name :: STRING, fileName :: STRING) // fixed name or FIFO
 CALL backup.all()                                          // every database, incl. system
 CALL restore.database(name :: STRING, fileName :: STRING)  // hot restore, see §4
 ```
+
+`backup.stream(name)` is the low-level streaming used by `neo4j-admin database backup`
+(§3): one metadata row, then the archive body in ~1 MiB chunks, holding the store-copy
+lock until the result is consumed.
 
 - `backup.database` / `restore.database` **throw** on an unknown, stopped, or failing
   database; `backup.all()` never throws — check `status` on every row.
@@ -84,6 +98,33 @@ wait; rm /backups/app.fifo
 
 Start the reader first; the procedure waits up to 60 s for it. The pipe is never deleted
 by the plugin, not even on failure.
+
+
+### neo4j-admin database backup (CLI)
+
+The jar registers a real `neo4j-admin` subcommand when it is on the admin classpath
+(`lib/`, see §1). It pulls consistent snapshots over Bolt, so the artifact lands where
+the command runs — no shared volume with the server needed:
+
+```bash
+# one database
+docker exec -e NEO4J_PASSWORD="$PW" dozerdb \
+  neo4j-admin database backup --from=localhost:7687 --database=app --to-path=/cli-out
+
+# every online database, including system
+docker exec -e NEO4J_PASSWORD="$PW" dozerdb \
+  neo4j-admin database backup --from=localhost:7687 --all --to-path=/cli-out
+```
+
+- `--user`/`--password` (or the `NEO4J_PASSWORD` environment variable) authenticate the
+  Bolt connection; `--compress=false` writes uncompressed artifacts; `--database='*'`
+  is the same as `--all`.
+- Artifacts are native `<database>.backup` files — the same format Enterprise produces.
+  `neo4j-admin database load <db> --from-path=<dir> --overwrite-destination=true`
+  loads one into a stopped database: `STOP DATABASE <db>` / `START DATABASE <db>` (no
+  `WAIT` — that clause is the enterprise gate; poll `SHOW DATABASE <db>` for the status).
+  For a single database in a running server, `restore.database` (§4) does stop-copy-start
+  in one call; the cold DR flow (§5) loads every artifact into a new store.
 
 ## 4. Hot restore (into the running server)
 
@@ -150,9 +191,12 @@ an active transaction log). Order: load → start → stop → check.
 bash smoke/smoke-test.sh       # Docker: backup under load, cold load, recovery, consistency check
 bash smoke/multidb-test.sh     # Docker: CREATE DATABASE, backup.all(), hot restores of app and
                                #         neo4j into the running server, cold restore of all three
+bash smoke/cli-backup-test.sh  # Docker: neo4j-admin database backup -> database load -> start
+                               #         recovery -> count
 ```
 
-Both need Docker and `graphstack/dozerdb:2026.10.2-1.2.1` (override with `IMAGE=...`).
+
+All three need Docker and `graphstack/dozerdb:2026.10.2-1.2.1` (override with `IMAGE=...`).
 They publish no ports and remove only the `nhb-*` containers they started.
 
 ## 7. Troubleshooting
@@ -167,6 +211,7 @@ They publish no ports and remove only the `nhb-*` containers they started.
 | restored database missing after cold restore | `system.dump` was not loaded with it (§5) |
 | `no reader opened <path> within 60.0 s` | FIFO stream: start the reader (e.g. `aws s3 cp`) before the call |
 | backup of one database `skipped: not available` | that database is stopped or failed; start it, or expect the row from `backup.all()` |
+| `STOP/START DATABASE ... WAIT` fails with `not supported in community edition` | the `WAIT` clause is the enterprise gate, not `STOP`/`START` itself; omit it and poll `SHOW DATABASE <db> YIELD currentStatus` |
 
 ## 8. Limitations
 
@@ -178,6 +223,8 @@ They publish no ports and remove only the `nhb-*` containers they started.
   `TransactionIdStore`): rebuild and rerun the tests for every Neo4j minor version.
 - `restore.database` from a FIFO/stream is not implemented; restore reads a regular file
   from `server.backup.directory`.
+- The CLI implements backup only; restoring uses `restore.database` (§4) or
+  `neo4j-admin database load` (§5).
 
 ## 9. Kubernetes
 

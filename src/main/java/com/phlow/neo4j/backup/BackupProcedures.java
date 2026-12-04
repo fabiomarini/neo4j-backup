@@ -6,7 +6,6 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Stream;
-import org.neo4j.common.DependencyResolver;
 import org.neo4j.configuration.Config;
 import org.neo4j.dbms.api.DatabaseManagementService;
 import org.neo4j.dbms.archive.IncorrectFormat;
@@ -18,6 +17,7 @@ import org.neo4j.procedure.Context;
 import org.neo4j.procedure.Description;
 import org.neo4j.procedure.Mode;
 import org.neo4j.procedure.Name;
+import org.neo4j.logging.InternalLog;
 import org.neo4j.procedure.Procedure;
 import org.neo4j.kernel.api.procedure.SystemProcedure;
 
@@ -122,6 +122,29 @@ public class BackupProcedures {
         return rows.stream();
     }
 
+    /**
+     * Streams a consistent snapshot of one database over Bolt for neo4j-admin database backup: one
+     * metadata row, then the archive body in ~1 MiB chunks. The store-copy lock is held until the
+     * result is fully consumed or the statement is closed.
+     */
+    @Admin
+    @Procedure(name = "backup.stream", mode = Mode.DBMS)
+    @SystemProcedure
+    @Description("Streams a consistent snapshot of one database as tar chunks for neo4j-admin database backup")
+    public Stream<HotBackupStream.Row> stream(@Name("name") String name) {
+        DatabaseManagementService dbms = dbms();
+        GraphDatabaseAPI target = (GraphDatabaseAPI) dbms.database(name);
+        if (!target.isAvailable(0)) {
+            throw new IllegalStateException("Database '" + name + "' is not available");
+        }
+        try {
+            return HotBackupStream.stream(HotBackupSnapshot.open(target, internalLog()));
+        } catch (IOException e) {
+            log.error("Streaming backup of '" + name + "' failed", e);
+            throw new RuntimeException(e.getMessage(), e);
+        }
+    }
+
     @Admin
     @Procedure(name = "restore.database", mode = Mode.DBMS)
     @SystemProcedure
@@ -153,16 +176,17 @@ public class BackupProcedures {
     }
 
     private HotBackup hotBackup() {
-        DependencyResolver deps = graph.getDependencyResolver();
-        Path dir = deps.resolveDependency(Config.class).get(BackupSettings.backup_directory);
-        return new HotBackup(dir, Clock.systemDefaultZone(),
-                deps.resolveDependency(LogService.class).getInternalLog(BackupProcedures.class));
+        Path dir = graph.getDependencyResolver().resolveDependency(Config.class).get(BackupSettings.backup_directory);
+        return new HotBackup(dir, Clock.systemDefaultZone(), internalLog());
     }
 
     private HotRestore hotRestore() {
-        DependencyResolver deps = graph.getDependencyResolver();
-        Config config = deps.resolveDependency(Config.class);
-        return new HotRestore(dbms(), config, config.get(BackupSettings.backup_directory),
-                deps.resolveDependency(LogService.class).getInternalLog(BackupProcedures.class));
+        Config config = graph.getDependencyResolver().resolveDependency(Config.class);
+        return new HotRestore(dbms(), config, config.get(BackupSettings.backup_directory), internalLog());
+    }
+
+    private InternalLog internalLog() {
+        return graph.getDependencyResolver().resolveDependency(LogService.class)
+                .getInternalLog(BackupProcedures.class);
     }
 }
