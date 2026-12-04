@@ -33,6 +33,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.neo4j.dbms.api.DatabaseManagementService;
 import org.neo4j.dbms.api.DatabaseManagementServiceBuilder;
+import org.neo4j.dbms.archive.ArchiveInput;
 import org.neo4j.dbms.archive.DumpFormatSelector;
 import org.neo4j.dbms.archive.Loader;
 import org.neo4j.graphdb.GraphDatabaseService;
@@ -40,8 +41,8 @@ import org.neo4j.io.fs.DefaultFileSystemAbstraction;
 import org.neo4j.io.layout.DatabaseLayout;
 import org.neo4j.io.layout.Neo4jLayout;
 import org.neo4j.kernel.api.procedure.GlobalProcedures;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.CheckPointer;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.SimpleTriggerInfo;
+import org.neo4j.wal.checkpoint.CheckPointer;
+import org.neo4j.wal.checkpoint.SimpleTriggerInfo;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.logging.NullLog;
 
@@ -210,7 +211,8 @@ class HotBackupTest {
         String prefix = "neostore.transaction.db.";
         long highestVersion = -1;
         long highestSize = -1;
-        try (InputStream in = DumpFormatSelector.decompress(() -> Files.newInputStream(r.path()))) {
+        try (InputStream in = DumpFormatSelector.decompress(
+                ArchiveInput.StreamInput.of(Files.newInputStream(r.path()), r.path().toString()))) {
             // Skip the Dumper metadata header: int format, long files, long bytes.
             new DataInputStream(in).skipNBytes(Integer.BYTES + 2L * Long.BYTES);
             TarArchiveInputStream tar = new TarArchiveInputStream(in);
@@ -367,6 +369,34 @@ class HotBackupTest {
         List<Map<String, Object>> rows = api.executeTransactionally(
                 "CALL backup.database($n)", Map.of("n", "neo4j"), r -> r.stream().toList());
         assertThat(rows.get(0).get("status")).isEqualTo("ok");
+    }
+
+    @Test
+    void procedureRestoreRejectsSystemDatabase() {
+        assertThatThrownBy(() -> api.executeTransactionally(
+                        "CALL restore.database('system', 'x.dump')", Map.of(), r -> r.stream().toList()))
+                .hasMessageContaining("system database cannot be hot-restored");
+    }
+
+    @Test
+    void procedureRestoreRejectsItsOwnDatabase() {
+        assertThatThrownBy(() -> api.executeTransactionally(
+                        "CALL restore.database('neo4j', 'x.dump')", Map.of(), r -> r.stream().toList()))
+                .hasMessageContaining("another database");
+    }
+
+    @Test
+    void procedureRestoreRejectsUnknownDatabase() {
+        assertThatThrownBy(() -> api.executeTransactionally(
+                        "CALL restore.database('nope', 'x.dump')", Map.of(), r -> r.stream().toList()))
+                .hasMessageContaining("unknown database: nope");
+    }
+
+    @Test
+    void procedureRestoreRejectsNonPlainFileNameBeforeNameChecks() {
+        assertThatThrownBy(() -> api.executeTransactionally(
+                        "CALL restore.database('nope', '../x.dump')", Map.of(), r -> r.stream().toList()))
+                .hasMessageContaining("fileName must be a plain file name");
     }
 
     private static boolean pipeOpenerAlive() {

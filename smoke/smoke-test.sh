@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Docker smoke test: hot backup on graphstack/dozerdb:5.26.27.0 under concurrent writes,
+# Docker smoke test: hot backup on graphstack/dozerdb:2026.10.2-1.2.1 under concurrent writes,
 # load the dump into a fresh store, start it (recovery), count assertion, then consistency check.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-IMAGE=graphstack/dozerdb:5.26.27.0
+IMAGE=${IMAGE:-graphstack/dozerdb:2026.10.2-1.2.1}
 RUN=smoke-$$
 SRC=nhb-src-$RUN
 RESTORED_C=nhb-restored-$RUN
@@ -52,14 +52,14 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 echo "== build"
 ./mvnw -q package -DskipTests
-JAR=target/neo4j-hot-backup-5.26.27.0.jar
+JAR=target/neo4j-hot-backup-2026.10.2.0.jar
 [ -f "$JAR" ] || fail "$JAR not built"
 
 echo "== start $SRC"
 docker run -d --name "$SRC" \
   -e NEO4J_AUTH=neo4j/smoketest1 \
   -e NEO4J_server_backup_directory=/backups \
-  -e NEO4J_dbms_security_procedures_unrestricted='backup.*' \
+  -e NEO4J_dbms_security_procedures_unrestricted='backup.*,restore.*' \
   -e NEO4J_server_memory_heap_max__size=1g \
   -e NEO4J_db_tx__log_rotation_size=128K \
   -v "$PWD/$JAR:/plugins/$(basename "$JAR"):ro" \

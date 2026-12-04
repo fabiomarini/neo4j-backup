@@ -1,24 +1,25 @@
 # neo4j-hot-backup
 
-A Neo4j Community / DozerDB 5.26 plugin that backs up a running database without stopping it.
+A Neo4j Community / DozerDB 2026.10 plugin that backs up a running database without stopping it.
 It writes a standard `.dump` file that `neo4j-admin database load` reads. Design:
 [docs/superpowers/specs/2026-10-04-hot-backup-plugin-design.md](docs/superpowers/specs/2026-10-04-hot-backup-plugin-design.md).
+Operational guide: [USAGE.md](USAGE.md).
 
 ## Install
 
-1. Copy `neo4j-hot-backup-5.26.27.0.jar` into `/plugins`.
+1. Copy `neo4j-hot-backup-2026.10.2.0.jar` into `/plugins`.
 2. Set `server.backup.directory` in `neo4j.conf`, or `NEO4J_server_backup_directory` in Docker.
    Default: `backups` under the Neo4j home (`/var/lib/neo4j/backups` in Docker). The directory
    must exist and be writable by Neo4j.
-3. Allow the procedures to use kernel internals: add `backup.*` to
+3. Allow the procedures to use kernel internals: add `backup.*` and `restore.*` to
    `dbms.security.procedures.unrestricted` (Docker: `NEO4J_dbms_security_procedures_unrestricted`,
-   comma-separated with APOC's entries, e.g. `apoc.*,backup.*`). Without it Neo4j loads the jar but
+   comma-separated with APOC's entries, e.g. `apoc.*,backup.*,restore.*`). Without it Neo4j loads the jar but
    reports the procedures as unavailable.
 4. Restart Neo4j.
 
 ## Procedures
 
-All three are admin-only.
+All four are admin-only.
 
 ```
 CALL backup.database(name :: STRING)
@@ -28,6 +29,9 @@ CALL backup.databaseTo(name :: STRING, fileName :: STRING)
   YIELD database, path, bytes, millis, status
 
 CALL backup.all()
+  YIELD database, path, bytes, millis, status
+
+CALL restore.database(name :: STRING, fileName :: STRING)
   YIELD database, path, bytes, millis, status
 ```
 
@@ -87,6 +91,23 @@ Then start Neo4j on the loaded store. Recovery runs on that first start and repl
 transaction log. `neo4j-admin database check` works only after that: on a store that has not been
 started it refuses with "Active logical log detected". So the order is load, start, stop, check.
 
+For a full restore of a multi-database server (DozerDB's `CREATE DATABASE`), load `system.dump`
+too: the user databases live in the system database's catalog, and a fresh system database does
+not know them, so their stores stay unmounted without it.
+
+### Hot restore (DozerDB multi-database)
+
+`CALL restore.database(name, fileName)` restores `server.backup.directory/fileName` into the
+**running** server: the target database is stopped, its files are replaced from the dump, and it
+is started again — recovery replays the copied transaction log on that start. The server and the
+other databases keep serving throughout; only the target is offline for the duration of the copy.
+
+- Invoke it from a different database than the target, e.g. `cypher-shell -d system`.
+- `system` cannot be hot-restored (it holds the catalog); restore it cold as above.
+- The default `neo4j` database can be hot-restored while the server runs.
+- The dump must belong to the same database lineage; restoring a different server's dumps needs
+  the cold path (`system.dump` loaded together with the user databases).
+
 ## How consistency works
 
 For each database:
@@ -111,13 +132,17 @@ Transactions closed after the log position was read are not in the backup.
 
 ```
 ./mvnw test                  # unit tests and the embedded integration test
-bash smoke/smoke-test.sh     # Docker: dozerdb 5.26.27.0, backup under load, load, start, count, check
+bash smoke/smoke-test.sh     # Docker: dozerdb 2026.10.2-1.2.1, backup under load, load, start, count, check
 ```
 
-The smoke test needs Docker and the `graphstack/dozerdb:5.26.27.0` image. It publishes no ports
-and removes only the `nhb-*` containers it started.
+The smoke tests need Docker and the `graphstack/dozerdb:2026.10.2-1.2.1` image (override with
+`IMAGE=...`). `smoke/multidb-test.sh` additionally checks DozerDB's multi-database feature:
+`CREATE DATABASE`, `backup.all()` over all databases, and a full restore including `system.dump`.
+They publish no ports and remove only the `nhb-*` containers they started.
 
 ## Versioning
 
-The jar version is `5.26.27.0`, matching DozerDB. The plugin uses internal kernel APIs, so rebuild
-and rerun the tests for every Neo4j minor version.
+The jar version is `2026.10.2.0`, matching the Neo4j tag it is built against (DozerDB releases are
+named `<neo4j-tag>-<dozerdb-version>`). The plugin uses internal kernel APIs (`org.neo4j.wal.*`,
+`StoreFileListing`, `TransactionIdStore`), so rebuild and rerun the tests for every Neo4j minor
+version. The 5.26 LTS line lives in the pre-2026 history of this repository.

@@ -19,17 +19,16 @@ import org.neo4j.graphdb.Resource;
 import org.neo4j.graphdb.ResourceIterator;
 import org.neo4j.io.layout.DatabaseLayout;
 import org.neo4j.kernel.database.Database;
-import org.neo4j.kernel.impl.transaction.log.LogPosition;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.CheckPointer;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.SimpleTriggerInfo;
-import org.neo4j.kernel.impl.transaction.log.checkpoint.StoreCopyCheckPointMutex;
-import org.neo4j.kernel.impl.transaction.log.files.LogFile;
-import org.neo4j.kernel.impl.transaction.log.files.LogFiles;
-import org.neo4j.kernel.impl.transaction.log.files.checkpoint.CheckpointFile;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.logging.InternalLog;
 import org.neo4j.storageengine.api.ClosedTransactionMetadata;
-import org.neo4j.storageengine.api.StoreFileMetadata;
+import org.neo4j.wal.LogFile;
+import org.neo4j.wal.LogPosition;
+import org.neo4j.wal.WALService;
+import org.neo4j.wal.checkpoint.CheckPointer;
+import org.neo4j.wal.checkpoint.CheckpointFile;
+import org.neo4j.wal.checkpoint.SimpleTriggerInfo;
+import org.neo4j.wal.checkpoint.StoreCopyCheckPointMutex;
 import org.neo4j.storageengine.api.TransactionIdStore;
 
 /** Consistent online backup of one started database into a Dumper-compatible .dump file. */
@@ -108,7 +107,7 @@ public final class HotBackup {
         CheckPointer checkPointer = deps.resolveDependency(CheckPointer.class);
         DatabaseLayout layout = deps.resolveDependency(DatabaseLayout.class);
         TransactionIdStore txIdStore = deps.resolveDependency(TransactionIdStore.class);
-        LogFiles logFiles = deps.resolveDependency(LogFiles.class);
+        WALService wal = deps.resolveDependency(WALService.class);
         Path dbDir = layout.databaseDirectory();
         Path txDir = layout.getTransactionLogsDirectory();
         String name = layout.getDatabaseName();
@@ -136,11 +135,11 @@ public final class HotBackup {
 
             // The kernel's listing, not a directory walk: Lucene deletes segment files at any time, and
             // keeping the iterator open pins its snapshots until the last store file is written.
-            try (ResourceIterator<StoreFileMetadata> listing =
+            try (ResourceIterator<Path> listing =
                     database.getStoreFileListing().builder().excludeLogFiles().build()) {
                 List<Path> storeFiles = new ArrayList<>();
                 while (listing.hasNext()) {
-                    Path p = listing.next().path();
+                    Path p = listing.next();
                     if (!p.startsWith(dbDir)) {
                         throw new IOException("Store file " + p + " is outside the database directory " + dbDir);
                     }
@@ -154,11 +153,11 @@ public final class HotBackup {
                     expectedFiles++;
                     expectedBytes += Files.size(f);
                 }
-                for (Path f : checkpointFiles(logFiles)) {
+                for (Path f : checkpointFiles(wal)) {
                     expectedFiles++;
                     expectedBytes += Files.size(f);
                 }
-                for (Path f : transactionLogFiles(logFiles.getLogFile())) {
+                for (Path f : transactionLogFiles(wal.getLogFile())) {
                     expectedFiles++;
                     expectedBytes += Files.size(f);
                 }
@@ -175,7 +174,7 @@ public final class HotBackup {
                     // committed by now, and the closed position covers all of them.
                     ClosedTransactionMetadata lastClosed = awaitClosed(txIdStore);
                     bound = lastClosed.logPosition();
-                    writeTransactionLogs(writer, txDir, logFiles, bound);
+                    writeTransactionLogs(writer, txDir, wal, bound);
                     log.info("Hot backup of '%s': transaction logs written up to version %d offset %d "
                                     + "(last closed tx %d)",
                             name, bound.getLogVersion(), bound.getByteOffset(),
@@ -228,12 +227,12 @@ public final class HotBackup {
 
     /** Checkpoint files whole, then transaction logs up to the bound: whole below its version, exactly
      *  getByteOffset() bytes of its version, nothing above. */
-    private static void writeTransactionLogs(DumpArchiveWriter writer, Path txDir, LogFiles logFiles, LogPosition bound)
+    private static void writeTransactionLogs(DumpArchiveWriter writer, Path txDir, WALService wal, LogPosition bound)
             throws IOException {
-        for (Path f : checkpointFiles(logFiles)) {
+        for (Path f : checkpointFiles(wal)) {
             writer.addFile(txDir, f);
         }
-        LogFile logFile = logFiles.getLogFile();
+        LogFile logFile = wal.getLogFile();
         boolean boundWritten = false;
         for (Path f : transactionLogFiles(logFile)) {
             long version = logFile.getLogVersion(f);
@@ -254,10 +253,10 @@ public final class HotBackup {
     private static ClosedTransactionMetadata awaitClosed(TransactionIdStore txIdStore) throws IOException {
         long committed = txIdStore.getLastCommittedTransactionId();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLOSE_WAIT_MILLIS);
-        while (txIdStore.getLastClosedTransactionId() < committed) {
+        while (txIdStore.getHighestGapFreeClosedTransactionId() < committed) {
             if (System.nanoTime() > deadline) {
                 throw new IOException("Timed out after " + CLOSE_WAIT_MILLIS + " ms waiting for transaction "
-                        + committed + " to close; last closed is " + txIdStore.getLastClosedTransactionId());
+                        + committed + " to close; last closed is " + txIdStore.getHighestGapFreeClosedTransactionId());
             }
             try {
                 Thread.sleep(CLOSE_POLL_MILLIS);
@@ -266,13 +265,13 @@ public final class HotBackup {
                 throw new IOException("Interrupted waiting for transaction " + committed + " to close", e);
             }
         }
-        return txIdStore.getLastClosedTransaction();
+        return txIdStore.getHighestGapFreeClosedTransaction();
     }
 
-    private static List<Path> checkpointFiles(LogFiles logFiles) throws IOException {
-        CheckpointFile checkpointFile = logFiles.getCheckpointFile();
-        return Arrays.stream(checkpointFile.getDetachedCheckpointFiles())
-                .sorted(Comparator.comparingLong(checkpointFile::getDetachedCheckpointLogFileVersion))
+    private static List<Path> checkpointFiles(WALService wal) throws IOException {
+        CheckpointFile checkpointFile = wal.getCheckpointFile();
+        return Arrays.stream(checkpointFile.getMatchedFiles())
+                .sorted(Comparator.comparingLong(checkpointFile::getLogVersion))
                 .toList();
     }
 

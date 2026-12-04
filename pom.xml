@@ -6,14 +6,14 @@
 
   <groupId>com.phlow.neo4j</groupId>
   <artifactId>neo4j-hot-backup</artifactId>
-  <version>5.26.27.0</version>
+  <version>2026.10.2.0</version>
   <packaging>jar</packaging>
   <name>neo4j-hot-backup</name>
   <description>Consistent online backup procedures for Neo4j Community / DozerDB, producing neo4j-admin load compatible .dump files.</description>
 
   <properties>
-    <neo4j.version>5.26.27</neo4j.version>
-    <maven.compiler.release>17</maven.compiler.release>
+    <neo4j.version>2026.10.2</neo4j.version>
+    <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
 

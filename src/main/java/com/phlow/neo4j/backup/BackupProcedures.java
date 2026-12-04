@@ -9,6 +9,7 @@ import java.util.stream.Stream;
 import org.neo4j.common.DependencyResolver;
 import org.neo4j.configuration.Config;
 import org.neo4j.dbms.api.DatabaseManagementService;
+import org.neo4j.dbms.archive.IncorrectFormat;
 import org.neo4j.kernel.internal.GraphDatabaseAPI;
 import org.neo4j.logging.Log;
 import org.neo4j.logging.internal.LogService;
@@ -18,6 +19,7 @@ import org.neo4j.procedure.Description;
 import org.neo4j.procedure.Mode;
 import org.neo4j.procedure.Name;
 import org.neo4j.procedure.Procedure;
+import org.neo4j.kernel.api.procedure.SystemProcedure;
 
 /** backup.database(name) and backup.all(): thin glue over {@link HotBackup}. */
 public class BackupProcedures {
@@ -46,6 +48,7 @@ public class BackupProcedures {
 
     @Admin
     @Procedure(name = "backup.database", mode = Mode.DBMS)
+    @SystemProcedure
     @Description("Consistent online backup of one database into server.backup.directory as a .dump file")
     public Stream<Output> database(@Name("name") String name) {
         DatabaseManagementService dbms = dbms();
@@ -70,6 +73,7 @@ public class BackupProcedures {
      */
     @Admin
     @Procedure(name = "backup.databaseTo", mode = Mode.DBMS)
+    @SystemProcedure
     @Description("Consistent online backup of one database into server.backup.directory/fileName; "
             + "an existing named pipe there is streamed into")
     public Stream<Output> databaseTo(@Name("name") String name, @Name("fileName") String fileName) {
@@ -95,6 +99,7 @@ public class BackupProcedures {
     /** One row per database; a failure of one database is reported in its row, never thrown. */
     @Admin
     @Procedure(name = "backup.all", mode = Mode.DBMS)
+    @SystemProcedure
     @Description("Consistent online backup of every database into server.backup.directory, one .dump each")
     public Stream<Output> all() {
         DatabaseManagementService dbms = dbms();
@@ -117,6 +122,26 @@ public class BackupProcedures {
         return rows.stream();
     }
 
+    @Admin
+    @Procedure(name = "restore.database", mode = Mode.DBMS)
+    @SystemProcedure
+    @Description("Hot restore of one database from server.backup.directory/fileName: the database is "
+            + "stopped, its files replaced from the .dump, and it is started again; the server keeps running. "
+            + "Invoke it from another database than the target, e.g. system.")
+    public Stream<Output> restore(@Name("name") String name, @Name("fileName") String fileName) {
+        HotRestore hot = hotRestore();
+        try {
+            HotRestore.Result r = hot.run(name, fileName, graph.databaseId().name());
+            return Stream.of(new Output(r.database(), r.path().toString(), r.bytes(), r.millis(), "ok"));
+        } catch (IOException | IncorrectFormat | RuntimeException e) {
+            log.error("Hot restore of '" + name + "' failed", e);
+            if (e instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException(e.getMessage(), e);
+        }
+    }
+
     private Output backup(HotBackup hot, String name, GraphDatabaseAPI target) throws IOException {
         HotBackup.Result r = hot.run(target);
         log.info("Hot backup of '%s' written to %s", name, r.path());
@@ -131,6 +156,13 @@ public class BackupProcedures {
         DependencyResolver deps = graph.getDependencyResolver();
         Path dir = deps.resolveDependency(Config.class).get(BackupSettings.backup_directory);
         return new HotBackup(dir, Clock.systemDefaultZone(),
+                deps.resolveDependency(LogService.class).getInternalLog(BackupProcedures.class));
+    }
+
+    private HotRestore hotRestore() {
+        DependencyResolver deps = graph.getDependencyResolver();
+        Config config = deps.resolveDependency(Config.class);
+        return new HotRestore(dbms(), config, config.get(BackupSettings.backup_directory),
                 deps.resolveDependency(LogService.class).getInternalLog(BackupProcedures.class));
     }
 }
